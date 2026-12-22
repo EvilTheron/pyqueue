@@ -5,6 +5,7 @@ Layout:
     data_dir/
     ├── .lock          only one broker may use the directory
     ├── ~offsets/      committed offsets of consumer groups (see `pyqueue.offsets`)
+    ├── ~producers/    monotonically increasing producer IDs (see `pyqueue.producers`)
     └── orders/        topic
         ├── 0/         partition: a `Log` directory with segments and its own lock
         └── 1/
@@ -14,9 +15,9 @@ directory `<name>~creating`, which is then renamed to `<name>` in one step. Afte
 a topic therefore exists with all its partitions or not at all. Leftovers of an
 interrupted creation are deleted at startup; `~` is not allowed in topic names, so a
 leftover can never be mistaken for a topic. Directories starting with `~` belong to
-the offset store and are skipped. Any other unexpected directory, or a topic
-whose partitions are not exactly `0..N-1`, stops the broker from starting: as with a
-damaged log, guessing could lose data.
+internal stores (`~offsets`, `~producers`) and are skipped. Any other unexpected
+directory, or a topic whose partitions are not exactly `0..N-1`, stops the broker from
+starting: as with a damaged log, guessing could lose data.
 
 Topic names become directory names, so they are restricted to lowercase ASCII letters,
 digits, `.`, `_` and `-`, up to 249 characters, and
@@ -49,7 +50,8 @@ from pyqueue.lock import DirectoryLock
 from pyqueue.log import Log, LogConfig, OffsetOutOfRangeError, fsync_directory
 from pyqueue.messages import MAX_FETCH_RECORDS_SIZE, MAX_RECORD_DATA_SIZE, ProduceRecord
 from pyqueue.offsets import DEFAULT_COMPACT_BYTES, OffsetStore
-from pyqueue.record import Record
+from pyqueue.producers import ProducerIdStore, ProducerState, UnknownProducerIdError
+from pyqueue.record import MAX_INT32, MAX_INT64, NO_PRODUCER_ID, NO_SEQUENCE, Record
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,7 @@ WINDOWS_RESERVED_NAMES = frozenset(
 CREATING_SUFFIX = "~creating"
 INTERNAL_PREFIX = "~"
 OFFSETS_DIR = "~offsets"
+PRODUCERS_DIR = "~producers"
 MAX_GROUP_LENGTH = 249
 # Every partition keeps files open (lock, segment, index), so the count is capped.
 MAX_PARTITIONS = 1000
@@ -109,9 +112,25 @@ def validate_group(group: str) -> None:
         raise InvalidRequestError(f"group name must have 1-{MAX_GROUP_LENGTH} characters")
 
 
+def _validate_producer_args(producer_id: int, base_sequence: int, count: int) -> bool:
+    """Return True if idempotent, False if non-idempotent, or raise `InvalidRequestError`."""
+    if producer_id == NO_PRODUCER_ID and base_sequence == NO_SEQUENCE:
+        return False
+    if (
+        0 <= producer_id <= MAX_INT64
+        and base_sequence >= 0
+        and base_sequence + count - 1 <= MAX_INT32
+    ):
+        return True
+    raise InvalidRequestError(
+        f"invalid producer metadata (producer_id={producer_id}, base_sequence={base_sequence})"
+    )
+
+
 class _Partition:
     def __init__(self, log: Log) -> None:
         self.log = log
+        self.producers = ProducerState.from_log(log)
         self.lock = threading.Lock()
 
 
@@ -126,6 +145,7 @@ class Broker:
         self.log_config = log_config or LogConfig()
         self._topics: dict[str, list[_Partition]] = {}
         self._offsets: OffsetStore | None = None
+        self._producer_ids: ProducerIdStore | None = None
         self._topics_lock = threading.Lock()
         self._closed = False
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -134,6 +154,7 @@ class Broker:
         try:
             self._load()
             self._offsets = OffsetStore(data_dir / OFFSETS_DIR, offsets_compact_bytes)
+            self._producer_ids = ProducerIdStore(data_dir / PRODUCERS_DIR)
         except BaseException:
             # Keep the original error; a second one from cleanup would only hide it.
             with contextlib.suppress(Exception):
@@ -174,13 +195,29 @@ class Broker:
             self._topics[name] = self._open_partitions(final)
         logger.info("created topic %s with %d partitions", name, partitions)
 
-    def produce(self, topic: str, partition: int, records: Sequence[ProduceRecord]) -> int:
+    def init_producer_id(self) -> int:
+        """Allocate and durably record a new unique producer ID."""
+        return self._producer_store().allocate()
+
+    def produce(
+        self,
+        topic: str,
+        partition: int,
+        records: Sequence[ProduceRecord],
+        *,
+        producer_id: int = NO_PRODUCER_ID,
+        base_sequence: int = NO_SEQUENCE,
+    ) -> int:
         """Append records to a partition and return the offset of the first one.
 
-        With the default log policy the records are on disk when this returns.
+        When `producer_id` and `base_sequence` are non-negative, the batch is checked
+        against the partition's `ProducerState`: a retry of a recent batch returns its
+        original base offset without writing duplicates, while gaps or mismatched retries
+        are rejected. With the default log policy the records are on disk when this returns.
         """
         if not records:
             raise InvalidRequestError("produce request has no records")
+        idempotent = _validate_producer_args(producer_id, base_sequence, len(records))
         for record in records:
             size = len(record.key or b"") + len(record.value)
             if size > MAX_RECORD_DATA_SIZE:
@@ -188,7 +225,20 @@ class Broker:
                     f"record key and value of {size} bytes exceed {MAX_RECORD_DATA_SIZE}"
                 )
         target = self._partition(topic, partition)
+        if idempotent and not self._producer_store().is_known(producer_id):
+            raise UnknownProducerIdError(f"unknown producer id {producer_id}")
         with target.lock:
+            if idempotent:
+                duplicate_offset = target.producers.check(producer_id, base_sequence, len(records))
+                if duplicate_offset is not None:
+                    return duplicate_offset
+                base_offset = target.log.append_batch(
+                    [(record.value, record.key) for record in records],
+                    producer_id=producer_id,
+                    base_sequence=base_sequence,
+                )
+                target.producers.record(producer_id, base_sequence, len(records), base_offset)
+                return base_offset
             return target.log.append_batch([(record.value, record.key) for record in records])
 
     def fetch(
@@ -296,15 +346,27 @@ class Broker:
         assert self._offsets is not None  # set in __init__ before the broker is usable
         return self._offsets
 
+    def _producer_store(self) -> ProducerIdStore:
+        with self._topics_lock:
+            self._check_open()
+        assert self._producer_ids is not None  # set in __init__ before the broker is usable
+        return self._producer_ids
+
     def _close_logs(self) -> None:
-        """Close every log and the offset store, even if some fail; raise the first error."""
+        """Close every log and internal store, even if some fail; raise the first error."""
         first_error: Exception | None = None
+        if self._producer_ids is not None:
+            try:
+                self._producer_ids.close()
+            except Exception as exc:
+                logger.exception("failed to close the producer ID store")
+                first_error = exc
         if self._offsets is not None:
             try:
                 self._offsets.close()
             except Exception as exc:
                 logger.exception("failed to close the offset store")
-                first_error = exc
+                first_error = first_error or exc
         for partitions in self._topics.values():
             for partition in partitions:
                 with partition.lock:

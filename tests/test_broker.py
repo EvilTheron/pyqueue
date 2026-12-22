@@ -8,6 +8,7 @@ from pyqueue.broker import (
     MAX_GROUP_LENGTH,
     MAX_PARTITIONS,
     OFFSETS_DIR,
+    PRODUCERS_DIR,
     Broker,
     BrokerCorruptError,
     BrokerError,
@@ -24,6 +25,12 @@ from pyqueue.messages import (
     ErrorCode,
     FetchResponse,
     ProduceRecord,
+)
+from pyqueue.producers import (
+    DuplicateSequenceError,
+    OutOfOrderSequenceError,
+    ProducerIdStore,
+    UnknownProducerIdError,
 )
 from pyqueue.protocol import Frame, RequestType, encode_frame
 
@@ -94,7 +101,7 @@ def test_invalid_topic_names(tmp_path: Path, name: str) -> None:
         with pytest.raises(InvalidRequestError):
             broker.create_topic(name, 1)
         assert broker.topics() == {}
-    assert sorted(p.name for p in tmp_path.iterdir()) == [".lock", OFFSETS_DIR]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".lock", OFFSETS_DIR, PRODUCERS_DIR]
 
 
 @pytest.mark.parametrize("partitions", [0, -1, MAX_PARTITIONS + 1])
@@ -364,3 +371,59 @@ def test_closed_broker_rejects_offset_requests(tmp_path: Path) -> None:
     broker.close()
     with pytest.raises(BrokerError, match="closed"):
         broker.fetch_offset("billing", "orders", 0)
+
+
+def test_idempotent_produce_deduplicates_and_survives_restart(tmp_path: Path) -> None:
+    with Broker(tmp_path) as broker:
+        broker.create_topic("orders", 2)
+        pid = broker.init_producer_id()
+        assert pid == 0
+        assert broker.init_producer_id() == 1
+
+        # Partition 0 and partition 1 have independent sequences.
+        first = records(b"a", b"b")
+        assert broker.produce("orders", 0, first, producer_id=pid, base_sequence=0) == 0
+        assert broker.produce("orders", 1, records(b"x"), producer_id=pid, base_sequence=0) == 0
+        # Retrying batch 0 returns the same base_offset without writing duplicates.
+        assert broker.produce("orders", 0, first, producer_id=pid, base_sequence=0) == 0
+        assert broker.produce("orders", 0, records(b"c"), producer_id=pid, base_sequence=2) == 2
+
+        with pytest.raises(OutOfOrderSequenceError):
+            broker.produce("orders", 0, records(b"skip"), producer_id=pid, base_sequence=4)
+        with pytest.raises(DuplicateSequenceError):
+            broker.produce("orders", 0, records(b"bad-size"), producer_id=pid, base_sequence=0)
+        with pytest.raises(UnknownProducerIdError):
+            broker.produce("orders", 0, records(b"who"), producer_id=99, base_sequence=0)
+        with pytest.raises(InvalidRequestError):
+            broker.produce("orders", 0, records(b"half"), producer_id=pid, base_sequence=-1)
+        with pytest.raises(InvalidRequestError):
+            broker.produce("orders", 0, records(b"half"), producer_id=-1, base_sequence=0)
+
+    # After restart, producer IDs continue monotonically and retries still deduplicate.
+    with Broker(tmp_path) as broker:
+        assert broker.init_producer_id() == 2
+        assert broker.produce("orders", 0, records(b"c"), producer_id=pid, base_sequence=2) == 2
+        assert broker.produce("orders", 0, records(b"d"), producer_id=pid, base_sequence=3) == 3
+        fetched, high_watermark = broker.fetch("orders", 0, 0, 1024)
+        assert high_watermark == 4
+        assert [r.value for r in fetched] == [b"a", b"b", b"c", b"d"]
+
+
+def test_close_continues_when_producer_store_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = Broker(tmp_path)
+    broker.create_topic("orders", 1)
+    real_close = ProducerIdStore.close
+
+    def failing_close(self: ProducerIdStore) -> None:
+        real_close(self)
+        raise OSError("producer store close failed")
+
+    monkeypatch.setattr(ProducerIdStore, "close", failing_close)
+    with pytest.raises(OSError, match="producer store close failed"):
+        broker.close()
+    monkeypatch.undo()
+    with pytest.raises(BrokerError, match="closed"):
+        broker.init_producer_id()
+    Broker(tmp_path).close()  # all locks were released despite the error
