@@ -37,6 +37,7 @@ from pyqueue.messages import (
     FetchOffsetResponse,
     FetchRequest,
     FetchResponse,
+    InitProducerIdResponse,
     MetadataRequest,
     MetadataResponse,
     ProduceRequest,
@@ -68,6 +69,7 @@ _ERROR_BODIES: dict[RequestType, Callable[[ErrorCode], bytes]] = {
     RequestType.COMMIT_OFFSET: lambda code: CommitOffsetResponse(code).encode(),
     RequestType.FETCH_OFFSET: lambda code: FetchOffsetResponse(code).encode(),
     RequestType.METADATA: lambda code: MetadataResponse(code).encode(),
+    RequestType.INIT_PRODUCER_ID: lambda code: InitProducerIdResponse(code).encode(),
 }
 
 
@@ -111,6 +113,8 @@ class RequestHandler:
                 return await self._commit_offset(CommitOffsetRequest.decode(frame.body))
             case RequestType.FETCH_OFFSET:
                 return await self._fetch_offset(FetchOffsetRequest.decode(frame.body))
+            case RequestType.INIT_PRODUCER_ID:
+                return InitProducerIdResponse(ErrorCode.UNSUPPORTED_REQUEST).encode()
 
     async def _create_topic(self, request: CreateTopicRequest) -> bytes:
         await asyncio.to_thread(self._broker.create_topic, request.topic, request.partitions)

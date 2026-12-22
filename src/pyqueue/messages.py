@@ -16,7 +16,9 @@ Bodies:
     CreateTopic   request:  topic: string, partitions: int32
                   response: error: uint16
     Produce       request:  topic: string, partition: int32,
-                            records: array of (key: bytes, value: bytes)
+                             producer_id: int64 (-1 if not idempotent),
+                             base_sequence: int32 (-1 if not idempotent),
+                             records: array of (key: bytes, value: bytes)
                   response: error: uint16, base_offset: int64
     Fetch         request:  topic: string, partition: int32, offset: int64, max_bytes: int32
                   response: error: uint16, high_watermark: int64,
@@ -28,6 +30,8 @@ Bodies:
                   response: error: uint16, offset: int64 (-1 if nothing committed)
     Metadata      request:  empty
                   response: error: uint16, topics: array of (name: string, partitions: int32)
+    InitProducerId request: empty
+                  response: error: uint16, producer_id: int64
 
 Decoding checks only the layout. Whether a topic exists or an offset makes sense is
 decided by the broker.
@@ -39,7 +43,7 @@ from enum import IntEnum
 from typing import Self
 
 from pyqueue.protocol import HEADER, MAX_FRAME_SIZE
-from pyqueue.record import Record
+from pyqueue.record import NO_PRODUCER_ID, NO_SEQUENCE, Record
 
 _U16 = struct.Struct(">H")
 _I32 = struct.Struct(">i")
@@ -66,6 +70,9 @@ class ErrorCode(IntEnum):
     RECORD_TOO_LARGE = 5
     STORAGE_ERROR = 6
     UNSUPPORTED_REQUEST = 7
+    OUT_OF_ORDER_SEQUENCE = 8
+    DUPLICATE_SEQUENCE = 9
+    UNKNOWN_PRODUCER_ID = 10
 
 
 class BodyError(Exception):
@@ -227,11 +234,15 @@ class ProduceRequest:
     topic: str
     partition: int
     records: tuple[ProduceRecord, ...]
+    producer_id: int = NO_PRODUCER_ID
+    base_sequence: int = NO_SEQUENCE
 
     def encode(self) -> bytes:
         w = _Writer()
         w.string(self.topic)
         w.i32(self.partition)
+        w.i64(self.producer_id)
+        w.i32(self.base_sequence)
         w.i32(len(self.records))
         for record in self.records:
             w.nullable_bytes(record.key)
@@ -243,12 +254,14 @@ class ProduceRequest:
         r = _Reader(body)
         topic = r.string()
         partition = r.i32()
+        producer_id = r.i64()
+        base_sequence = r.i32()
         records = []
         for _ in range(r.count()):
             key = r.nullable_bytes()
             records.append(ProduceRecord(r.required_bytes(), key))
         r.finish()
-        return cls(topic, partition, tuple(records))
+        return cls(topic, partition, tuple(records), producer_id, base_sequence)
 
 
 @dataclass(frozen=True, slots=True)
@@ -444,3 +457,33 @@ class MetadataResponse:
         topics = [TopicMetadata(r.string(), r.i32()) for _ in range(r.count())]
         r.finish()
         return cls(error, tuple(topics))
+
+
+@dataclass(frozen=True, slots=True)
+class InitProducerIdRequest:
+    def encode(self) -> bytes:
+        return b""
+
+    @classmethod
+    def decode(cls, body: bytes) -> Self:
+        _Reader(body).finish()
+        return cls()
+
+
+@dataclass(frozen=True, slots=True)
+class InitProducerIdResponse:
+    error: ErrorCode
+    producer_id: int = NO_PRODUCER_ID
+
+    def encode(self) -> bytes:
+        w = _Writer()
+        w.u16(self.error)
+        w.i64(self.producer_id)
+        return w.getvalue()
+
+    @classmethod
+    def decode(cls, body: bytes) -> Self:
+        r = _Reader(body)
+        message = cls(r.error_code(), r.i64())
+        r.finish()
+        return message

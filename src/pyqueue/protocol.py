@@ -25,6 +25,7 @@ class RequestType(IntEnum):
     FETCH_OFFSET = 3
     METADATA = 4
     CREATE_TOPIC = 5
+    INIT_PRODUCER_ID = 6
 
 
 class ProtocolError(Exception):
