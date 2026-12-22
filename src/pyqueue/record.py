@@ -5,11 +5,13 @@ Record layout (all integers big-endian):
     +----------------+---------------+----------------+---------------------+
     | length: uint32 | crc32: uint32 | offset: uint64 | timestamp_ms: int64 |
     +----------------+---------------+----------------+---------------------+
-    | key_len: int32 | key           | value                                |
-    +----------------+---------------+--------------------------------------+
+    | producer_id: int64 | sequence: int32 | key_len: int32 | key | value   |
+    +--------------------+-----------------+----------------+-----+---------+
 
 `length` counts every byte after itself. `crc32` covers every byte after itself.
-`key_len` is -1 when the record has no key; the value takes the remaining bytes.
+`producer_id` and `sequence` are both `-1` for non-idempotent records and both
+non-negative for idempotent records. `key_len` is `-1` when the record has no key;
+the value takes the remaining bytes.
 """
 
 import struct
@@ -18,10 +20,14 @@ from dataclasses import dataclass
 
 LENGTH = struct.Struct(">I")
 CRC = struct.Struct(">I")
-FIELDS = struct.Struct(">Qqi")  # offset, timestamp_ms, key_len
+FIELDS = struct.Struct(">Qqqii")  # offset, timestamp_ms, producer_id, sequence, key_len
 MIN_LENGTH = CRC.size + FIELDS.size
 MAX_RECORD_SIZE = 1024 * 1024
 NO_KEY = -1
+NO_PRODUCER_ID = -1
+NO_SEQUENCE = -1
+MAX_INT32 = 2**31 - 1
+MAX_INT64 = 2**63 - 1
 
 
 class RecordError(Exception):
@@ -42,13 +48,29 @@ class Record:
     timestamp_ms: int
     key: bytes | None
     value: bytes
+    producer_id: int = NO_PRODUCER_ID
+    sequence: int = NO_SEQUENCE
+
+
+def _valid_producer_fields(producer_id: int, sequence: int) -> bool:
+    if producer_id == NO_PRODUCER_ID and sequence == NO_SEQUENCE:
+        return True
+    return 0 <= producer_id <= MAX_INT64 and 0 <= sequence <= MAX_INT32
 
 
 def encode_record(record: Record) -> bytes:
     """Serialise a record, including its length prefix and checksum."""
+    if not _valid_producer_fields(record.producer_id, record.sequence):
+        raise RecordError(f"invalid producer metadata ({record.producer_id}, {record.sequence})")
     key_len = NO_KEY if record.key is None else len(record.key)
     try:
-        fields = FIELDS.pack(record.offset, record.timestamp_ms, key_len)
+        fields = FIELDS.pack(
+            record.offset,
+            record.timestamp_ms,
+            record.producer_id,
+            record.sequence,
+            key_len,
+        )
     except struct.error as exc:
         raise RecordError(f"invalid record fields: {exc}") from exc
     body = fields + (record.key or b"") + record.value
@@ -96,7 +118,13 @@ def decode_record(data: bytes, position: int = 0) -> tuple[Record, int]:
     values = FIELDS.unpack_from(body)
     offset: int = values[0]
     timestamp_ms: int = values[1]
-    key_len: int = values[2]
+    producer_id: int = values[2]
+    sequence: int = values[3]
+    key_len: int = values[4]
+    if not _valid_producer_fields(producer_id, sequence):
+        raise CorruptRecordError(
+            f"invalid producer metadata ({producer_id}, {sequence}) at position {position}"
+        )
     rest = body[FIELDS.size :]
     if key_len == NO_KEY:
         key = None
@@ -107,4 +135,4 @@ def decode_record(data: bytes, position: int = 0) -> tuple[Record, int]:
     else:
         raise CorruptRecordError(f"invalid key length {key_len} at position {position}")
 
-    return Record(offset, timestamp_ms, key, value), LENGTH.size + length
+    return Record(offset, timestamp_ms, key, value, producer_id, sequence), LENGTH.size + length

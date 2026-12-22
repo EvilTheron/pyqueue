@@ -52,7 +52,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -60,7 +60,17 @@ from typing import Self
 
 from pyqueue.index import MAX_UINT32
 from pyqueue.lock import DirectoryLock
-from pyqueue.record import MAX_RECORD_SIZE, Record, check_size, encoded_size
+from pyqueue.record import (
+    MAX_INT32,
+    MAX_INT64,
+    MAX_RECORD_SIZE,
+    NO_PRODUCER_ID,
+    NO_SEQUENCE,
+    Record,
+    RecordError,
+    check_size,
+    encoded_size,
+)
 from pyqueue.segment import (
     DEFAULT_INDEX_INTERVAL_BYTES,
     Segment,
@@ -177,7 +187,13 @@ class Log:
         return self._closed
 
     def append(
-        self, value: bytes, key: bytes | None = None, timestamp_ms: int | None = None
+        self,
+        value: bytes,
+        key: bytes | None = None,
+        timestamp_ms: int | None = None,
+        *,
+        producer_id: int = NO_PRODUCER_ID,
+        sequence: int = NO_SEQUENCE,
     ) -> int:
         """Append a record and return its offset.
 
@@ -185,10 +201,19 @@ class Log:
         is raised, the record may or may not be in the log after a restart, so the caller
         must treat it as not acknowledged.
         """
-        return self.append_batch([(value, key)], timestamp_ms)
+        if producer_id == NO_PRODUCER_ID and sequence == NO_SEQUENCE:
+            return self.append_batch([(value, key)], timestamp_ms)
+        return self.append_batch(
+            [(value, key)], timestamp_ms, producer_id=producer_id, base_sequence=sequence
+        )
 
     def append_batch(
-        self, records: Sequence[tuple[bytes, bytes | None]], timestamp_ms: int | None = None
+        self,
+        records: Sequence[tuple[bytes, bytes | None]],
+        timestamp_ms: int | None = None,
+        *,
+        producer_id: int = NO_PRODUCER_ID,
+        base_sequence: int = NO_SEQUENCE,
     ) -> int:
         """Append `(value, key)` pairs with one timestamp and return the first offset.
 
@@ -201,6 +226,16 @@ class Log:
         if not records:
             raise ValueError("batch must not be empty")
         self._check_writable()
+        if producer_id == NO_PRODUCER_ID and base_sequence == NO_SEQUENCE:
+            idempotent = False
+        elif (
+            0 <= producer_id <= MAX_INT64
+            and base_sequence >= 0
+            and base_sequence + len(records) - 1 <= MAX_INT32
+        ):
+            idempotent = True
+        else:
+            raise RecordError(f"invalid producer metadata ({producer_id}, {base_sequence})")
         for value, key in records:
             check_size(key, value)
         if timestamp_ms is None:
@@ -209,16 +244,32 @@ class Log:
         base_offset = self.next_offset
         self._dirty = True
         try:
-            for value, key in records:
+            for index, (value, key) in enumerate(records):
                 if self._segments[-1].size >= self.config.segment_bytes:
                     self._roll()
-                self._segments[-1].append(value, key, timestamp_ms)
+                if idempotent:
+                    self._segments[-1].append(
+                        value,
+                        key,
+                        timestamp_ms,
+                        producer_id=producer_id,
+                        sequence=base_sequence + index,
+                    )
+                else:
+                    self._segments[-1].append(value, key, timestamp_ms)
         except OSError as exc:
             self._failure = exc
             raise
         if self.config.fsync_interval_ms == 0:
             self.sync()
         return base_offset
+
+    def iter_records(self) -> Iterator[Record]:
+        """Yield every record in the log from oldest to newest."""
+        self._check_open()
+        for segment in self._segments:
+            for _, record in segment.records():
+                yield record
 
     def read(self, offset: int, max_bytes: int = MAX_RECORD_SIZE) -> list[Record]:
         """Read records starting at `offset`, up to about `max_bytes` of encoded data.

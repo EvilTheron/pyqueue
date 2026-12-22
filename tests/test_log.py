@@ -21,7 +21,7 @@ from pyqueue.record import MAX_RECORD_SIZE, Record, RecordError, encoded_size
 from pyqueue.segment import Segment, segment_path
 
 # Every record below is 58 bytes: 28 bytes of header and a 30-byte value.
-VALUE = b"x" * 30
+VALUE = b"x" * 18
 RECORD_SIZE = 58
 SMALL = LogConfig(segment_bytes=200, index_interval_bytes=100)  # 4 records per segment
 
@@ -646,3 +646,35 @@ def test_failed_write_in_batch_stops_writes(
     with Log(tmp_path) as reopened:
         # The unacknowledged batch left a prefix behind; the log is still consistent.
         assert [record.value for record in reopened.read(0)] == [b"a"]
+
+
+def test_append_batch_with_producer_metadata_and_iter_records(tmp_path: Path) -> None:
+    with Log(tmp_path, SMALL) as log:
+        batch = [(VALUE, None), (VALUE, b"k"), (VALUE, None), (VALUE, None)]
+        assert log.append_batch(batch, 10, producer_id=7, base_sequence=0) == 0
+        assert log.append(VALUE, timestamp_ms=11, producer_id=7, sequence=4) == 4
+        assert log.append(VALUE, timestamp_ms=12) == 5
+        assert log.segment_count == 2
+        all_records = list(log.iter_records())
+        assert [(r.offset, r.producer_id, r.sequence) for r in all_records] == [
+            (0, 7, 0),
+            (1, 7, 1),
+            (2, 7, 2),
+            (3, 7, 3),
+            (4, 7, 4),
+            (5, -1, -1),
+        ]
+
+
+@pytest.mark.parametrize(("producer_id", "base_sequence"), [(0, -1), (-1, 0), (0, 2**31 - 1)])
+def test_append_batch_rejects_invalid_producer_metadata(
+    tmp_path: Path, producer_id: int, base_sequence: int
+) -> None:
+    with Log(tmp_path) as log:
+        with pytest.raises(RecordError):
+            log.append_batch(
+                [(b"a", None), (b"b", None)],
+                producer_id=producer_id,
+                base_sequence=base_sequence,
+            )
+        assert log.next_offset == 0

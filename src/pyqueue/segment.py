@@ -32,6 +32,8 @@ from pyqueue.record import (
     LENGTH,
     MAX_RECORD_SIZE,
     MIN_LENGTH,
+    NO_PRODUCER_ID,
+    NO_SEQUENCE,
     CorruptRecordError,
     IncompleteRecordError,
     Record,
@@ -94,7 +96,13 @@ class Segment:
         return self._file.closed
 
     def append(
-        self, value: bytes, key: bytes | None = None, timestamp_ms: int | None = None
+        self,
+        value: bytes,
+        key: bytes | None = None,
+        timestamp_ms: int | None = None,
+        *,
+        producer_id: int = NO_PRODUCER_ID,
+        sequence: int = NO_SEQUENCE,
     ) -> int:
         """Write a record at the end of the segment and return its offset.
 
@@ -106,7 +114,7 @@ class Segment:
             timestamp_ms = time.time_ns() // 1_000_000
         offset = self.next_offset
         position = self.size
-        data = encode_record(Record(offset, timestamp_ms, key, value))
+        data = encode_record(Record(offset, timestamp_ms, key, value, producer_id, sequence))
         self._file.seek(position)
         self._file.write(data)
         self._file.flush()

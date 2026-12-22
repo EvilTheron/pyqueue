@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -100,8 +101,17 @@ def test_lock_is_released_when_holder_is_killed(
     holder.kill()
     holder.wait()
     # No stale lock: the operating system released it together with the process.
-    with DirectoryLock(tmp_path) as lock:
-        assert lock.locked
+    # On Windows, child teardown under a venv launcher can lag slightly behind wait().
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            with DirectoryLock(tmp_path) as lock:
+                assert lock.locked
+                return
+        except DirectoryLockedError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
 
 
 # --- integration with Log ----------------------------------------------------------

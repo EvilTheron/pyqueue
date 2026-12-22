@@ -4,7 +4,12 @@ import zlib
 import pytest
 
 from pyqueue.record import (
+    MAX_INT32,
+    MAX_INT64,
     MAX_RECORD_SIZE,
+    MIN_LENGTH,
+    NO_PRODUCER_ID,
+    NO_SEQUENCE,
     CorruptRecordError,
     IncompleteRecordError,
     Record,
@@ -16,11 +21,29 @@ from pyqueue.record import (
 )
 
 RECORD = Record(offset=7, timestamp_ms=1_700_000_000_000, key=b"user-1", value=b"hello")
+IDEMPOTENT_RECORD = Record(
+    offset=7,
+    timestamp_ms=1_700_000_000_000,
+    key=b"user-1",
+    value=b"hello",
+    producer_id=42,
+    sequence=9,
+)
 
 
 def test_encode_layout() -> None:
     data = encode_record(RECORD)
-    body = struct.pack(">Qqi", 7, 1_700_000_000_000, 6) + b"user-1" + b"hello"
+    body = (
+        struct.pack(">Qqqii", 7, 1_700_000_000_000, NO_PRODUCER_ID, NO_SEQUENCE, 6)
+        + b"user-1"
+        + b"hello"
+    )
+    assert data == struct.pack(">II", 4 + len(body), zlib.crc32(body)) + body
+
+
+def test_encode_layout_with_producer_metadata() -> None:
+    data = encode_record(IDEMPOTENT_RECORD)
+    body = struct.pack(">Qqqii", 7, 1_700_000_000_000, 42, 9, 6) + b"user-1" + b"hello"
     assert data == struct.pack(">II", 4 + len(body), zlib.crc32(body)) + body
 
 
@@ -28,9 +51,10 @@ def test_encode_layout() -> None:
     "record",
     [
         RECORD,
+        IDEMPOTENT_RECORD,
         Record(0, 0, None, b"no key"),
-        Record(1, 0, b"", b"empty key"),
-        Record(2, -1, b"key", b""),
+        Record(1, 0, b"", b"empty key", producer_id=0, sequence=0),
+        Record(2, -1, b"key", b"", producer_id=MAX_INT64, sequence=MAX_INT32),
         Record(2**64 - 1, 2**63 - 1, None, bytes(range(256)) * 100),
     ],
 )
@@ -66,7 +90,7 @@ def test_any_flipped_byte_after_length_is_detected(index: int) -> None:
         decode_record(bytes(data))
 
 
-@pytest.mark.parametrize("length", [0, 19, MAX_RECORD_SIZE + 1, 2**32 - 1])
+@pytest.mark.parametrize("length", [0, MIN_LENGTH - 1, MAX_RECORD_SIZE + 1, 2**32 - 1])
 def test_invalid_length_is_corrupt(length: int) -> None:
     data = struct.pack(">I", length) + bytes(64)
     with pytest.raises(CorruptRecordError):
@@ -76,9 +100,26 @@ def test_invalid_length_is_corrupt(length: int) -> None:
 @pytest.mark.parametrize("key_len", [-2, 100])
 def test_invalid_key_length_is_corrupt(key_len: int) -> None:
     # A valid checksum over a bad key length: only the key length check can catch it.
-    body = struct.pack(">Qqi", 0, 0, key_len) + b"abc"
+    body = struct.pack(">Qqqii", 0, 0, NO_PRODUCER_ID, NO_SEQUENCE, key_len) + b"abc"
     data = struct.pack(">II", 4 + len(body), zlib.crc32(body)) + body
     with pytest.raises(CorruptRecordError):
+        decode_record(data)
+
+
+@pytest.mark.parametrize(
+    ("producer_id", "sequence"),
+    [(0, -1), (-1, 0), (-2, -1), (-1, -2), (MAX_INT64 + 1, 0), (0, MAX_INT32 + 1)],
+)
+def test_encode_rejects_invalid_producer_metadata(producer_id: int, sequence: int) -> None:
+    with pytest.raises(RecordError):
+        encode_record(Record(0, 0, None, b"", producer_id=producer_id, sequence=sequence))
+
+
+@pytest.mark.parametrize(("producer_id", "sequence"), [(0, -1), (-1, 0), (-2, -2)])
+def test_decode_rejects_invalid_producer_metadata(producer_id: int, sequence: int) -> None:
+    body = struct.pack(">Qqqii", 0, 0, producer_id, sequence, -1)
+    data = struct.pack(">II", 4 + len(body), zlib.crc32(body)) + body
+    with pytest.raises(CorruptRecordError, match="producer metadata"):
         decode_record(data)
 
 

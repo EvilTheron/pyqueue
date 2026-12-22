@@ -178,7 +178,7 @@ def test_invalid_index_interval_is_rejected(tmp_path: Path) -> None:
 def test_index_gets_an_entry_every_interval(tmp_path: Path) -> None:
     with Segment(tmp_path, 0, index_interval_bytes=100) as segment:
         for i in range(20):
-            segment.append(b"x" * 30, timestamp_ms=i)  # 58 bytes per record
+            segment.append(b"x" * 18, timestamp_ms=i)  # 58 bytes per record
         positions = {p: r.offset for p, r in segment.records()}
         entries = segment.index.entries()
         # 58 bytes per record, entry after >= 100 bytes: every second record is indexed.
