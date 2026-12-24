@@ -1,0 +1,22 @@
+services:
+  pyqueue:
+    build: .
+    ports:
+      - "${PYQUEUE_PORT:-9092}:9092"
+    environment:
+      PYQUEUE_HOST: "0.0.0.0"
+      PYQUEUE_PORT: "9092"
+      PYQUEUE_DATA_DIR: "/data"
+      PYQUEUE_SEGMENT_BYTES: "${PYQUEUE_SEGMENT_BYTES:-67108864}"
+      PYQUEUE_FSYNC_INTERVAL_MS: "${PYQUEUE_FSYNC_INTERVAL_MS:-0}"
+      PYQUEUE_RETENTION_BYTES: "${PYQUEUE_RETENTION_BYTES:-}"
+      PYQUEUE_RETENTION_MS: "${PYQUEUE_RETENTION_MS:-}"
+      PYQUEUE_RETENTION_INTERVAL_MS: "${PYQUEUE_RETENTION_INTERVAL_MS:-60000}"
+      PYQUEUE_LOG_LEVEL: "${PYQUEUE_LOG_LEVEL:-INFO}"
+    volumes:
+      - pyqueue_data:/data
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+volumes:
+  pyqueue_data:

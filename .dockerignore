@@ -1,0 +1,16 @@
+.git
+.github
+.gitignore
+.idea
+.venv
+.mypy_cache
+.pytest_cache
+.ruff_cache
+.coverage
+__pycache__
+*.py[cod]
+data/
+tests/
+scripts/
+JOURNAL.md
+*.zip
