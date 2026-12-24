@@ -1,7 +1,7 @@
 import asyncio
 import threading
 import time
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 from pathlib import Path
 
 import pytest
@@ -128,7 +128,7 @@ async def test_commit_and_fetch_offset(server: Server) -> None:
 async def test_storage_failures_become_storage_error(
     server: Server, broker: Broker, monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
-    def failing_produce(*args: object) -> int:
+    def failing_produce(*args: object, **kwargs: object) -> int:
         raise error
 
     async with Client(port=server.port) as client:
@@ -175,9 +175,18 @@ async def test_slow_disk_does_not_block_other_clients(
 ) -> None:
     real_produce = broker.produce
 
-    def slow_produce(topic: str, partition: int, records: list[ProduceRecord]) -> int:
+    def slow_produce(
+        topic: str,
+        partition: int,
+        records: Sequence[ProduceRecord],
+        *,
+        producer_id: int = -1,
+        base_sequence: int = -1,
+    ) -> int:
         time.sleep(0.5)  # imitates a slow fsync
-        return real_produce(topic, partition, records)
+        return real_produce(
+            topic, partition, records, producer_id=producer_id, base_sequence=base_sequence
+        )
 
     async with Client(port=server.port) as writer, Client(port=server.port) as reader:
         await writer.create_topic("orders", 1)

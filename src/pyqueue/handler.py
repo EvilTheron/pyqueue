@@ -7,7 +7,7 @@ syncs. The broker is thread-safe for exactly this reason.
 Expected failures become error codes in the response, and the connection stays open:
 
 * a body that does not match its layout: `INVALID_REQUEST`;
-* a broker refusal (unknown topic, offset out of range, ...): its own code;
+* a broker refusal (unknown topic, offset out of range, bad sequence, ...): its own code;
 * a disk or log failure: `STORAGE_ERROR`, logged on the server with the details.
 
 Anything else is a bug: it propagates, the server logs it and closes that connection.
@@ -37,12 +37,18 @@ from pyqueue.messages import (
     FetchOffsetResponse,
     FetchRequest,
     FetchResponse,
+    InitProducerIdRequest,
     InitProducerIdResponse,
     MetadataRequest,
     MetadataResponse,
     ProduceRequest,
     ProduceResponse,
     TopicMetadata,
+)
+from pyqueue.producers import (
+    DuplicateSequenceError,
+    OutOfOrderSequenceError,
+    UnknownProducerIdError,
 )
 from pyqueue.protocol import Frame, RequestType
 
@@ -56,6 +62,9 @@ _ERROR_CODES: list[tuple[type[Exception], ErrorCode]] = [
     (TopicExistsError, ErrorCode.TOPIC_ALREADY_EXISTS),
     (RecordTooLargeError, ErrorCode.RECORD_TOO_LARGE),
     (OffsetOutOfRangeError, ErrorCode.OFFSET_OUT_OF_RANGE),
+    (OutOfOrderSequenceError, ErrorCode.OUT_OF_ORDER_SEQUENCE),
+    (DuplicateSequenceError, ErrorCode.DUPLICATE_SEQUENCE),
+    (UnknownProducerIdError, ErrorCode.UNKNOWN_PRODUCER_ID),
     (LogError, ErrorCode.STORAGE_ERROR),
     (BrokerError, ErrorCode.STORAGE_ERROR),
     (OSError, ErrorCode.STORAGE_ERROR),
@@ -114,7 +123,7 @@ class RequestHandler:
             case RequestType.FETCH_OFFSET:
                 return await self._fetch_offset(FetchOffsetRequest.decode(frame.body))
             case RequestType.INIT_PRODUCER_ID:
-                return InitProducerIdResponse(ErrorCode.UNSUPPORTED_REQUEST).encode()
+                return await self._init_producer_id(InitProducerIdRequest.decode(frame.body))
 
     async def _create_topic(self, request: CreateTopicRequest) -> bytes:
         await asyncio.to_thread(self._broker.create_topic, request.topic, request.partitions)
@@ -122,7 +131,12 @@ class RequestHandler:
 
     async def _produce(self, request: ProduceRequest) -> bytes:
         base_offset = await asyncio.to_thread(
-            self._broker.produce, request.topic, request.partition, request.records
+            self._broker.produce,
+            request.topic,
+            request.partition,
+            request.records,
+            producer_id=request.producer_id,
+            base_sequence=request.base_sequence,
         )
         return ProduceResponse(ErrorCode.NONE, base_offset).encode()
 
@@ -152,3 +166,7 @@ class RequestHandler:
         topics = await asyncio.to_thread(self._broker.topics)
         metadata = tuple(TopicMetadata(name, count) for name, count in topics.items())
         return MetadataResponse(ErrorCode.NONE, metadata).encode()
+
+    async def _init_producer_id(self, request: InitProducerIdRequest) -> bytes:
+        producer_id = await asyncio.to_thread(self._broker.init_producer_id)
+        return InitProducerIdResponse(ErrorCode.NONE, producer_id).encode()

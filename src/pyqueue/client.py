@@ -1,8 +1,13 @@
 """Asyncio client for the PyQueue frame protocol.
 
-`request()` sends raw frames. The typed methods (`create_topic`, `produce`, `fetch`,
-`commit_offset`, `fetch_offset`, `metadata`) encode the request body, decode the response
-and raise `RequestFailedError` if the broker answered with an error code.
+`request()` sends raw frames. The typed methods (`create_topic`, `init_producer_id`,
+`produce`, `fetch`, `commit_offset`, `fetch_offset`, `metadata`) encode the request body,
+decode the response and raise `RequestFailedError` if the broker answered with an error
+code.
+
+`IdempotentProducer` wraps `Client`: it allocates a producer ID once, tracks sequence
+numbers per `(topic, partition)` and retries the same batch on connection loss or
+`STORAGE_ERROR`, relying on broker-side deduplication to prevent duplicates.
 """
 
 import asyncio
@@ -23,6 +28,8 @@ from pyqueue.messages import (
     FetchOffsetResponse,
     FetchRequest,
     FetchResponse,
+    InitProducerIdRequest,
+    InitProducerIdResponse,
     MetadataRequest,
     MetadataResponse,
     ProduceRecord,
@@ -30,7 +37,7 @@ from pyqueue.messages import (
     ProduceResponse,
 )
 from pyqueue.protocol import Frame, ProtocolError, RequestType
-from pyqueue.record import Record
+from pyqueue.record import NO_PRODUCER_ID, NO_SEQUENCE, Record
 from pyqueue.transport import read_frame, write_frame
 
 logger = logging.getLogger(__name__)
@@ -120,9 +127,24 @@ class Client:
         )
         _check(RequestType.CREATE_TOPIC, CreateTopicResponse.decode(frame.body).error)
 
-    async def produce(self, topic: str, partition: int, records: Sequence[ProduceRecord]) -> int:
+    async def init_producer_id(self) -> int:
+        """Request a new unique producer ID from the broker."""
+        frame = await self.request(RequestType.INIT_PRODUCER_ID, InitProducerIdRequest().encode())
+        response = InitProducerIdResponse.decode(frame.body)
+        _check(RequestType.INIT_PRODUCER_ID, response.error)
+        return response.producer_id
+
+    async def produce(
+        self,
+        topic: str,
+        partition: int,
+        records: Sequence[ProduceRecord],
+        *,
+        producer_id: int = NO_PRODUCER_ID,
+        base_sequence: int = NO_SEQUENCE,
+    ) -> int:
         """Send records to a partition and return the offset of the first one."""
-        body = ProduceRequest(topic, partition, tuple(records)).encode()
+        body = ProduceRequest(topic, partition, tuple(records), producer_id, base_sequence).encode()
         response = ProduceResponse.decode((await self.request(RequestType.PRODUCE, body)).body)
         _check(RequestType.PRODUCE, response.error)
         return response.base_offset
@@ -175,3 +197,104 @@ class Client:
             for pending in self._pending.values():
                 if not pending.done():
                     pending.set_exception(error)
+
+
+class IdempotentProducer:
+    """High-level producer that assigns sequence numbers and retries transient failures."""
+
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 9092,
+        *,
+        timeout: float = 5.0,
+        max_retries: int = 3,
+        retry_delay: float = 0.05,
+    ) -> None:
+        if max_retries < 0:
+            raise ValueError(f"max_retries must not be negative, got {max_retries}")
+        if retry_delay < 0:
+            raise ValueError(f"retry_delay must not be negative, got {retry_delay}")
+        self._host = host
+        self._port = port
+        self._timeout = timeout
+        self._max_retries = max_retries
+        self._retry_delay = retry_delay
+        self._client: Client | None = None
+        self._producer_id: int | None = None
+        self._sequences: dict[tuple[str, int], int] = {}
+        self._lock = asyncio.Lock()
+
+    @property
+    def producer_id(self) -> int:
+        if self._producer_id is None:
+            raise RuntimeError("producer is not started")
+        return self._producer_id
+
+    async def start(self) -> None:
+        client = Client(self._host, self._port, self._timeout)
+        await client.connect()
+        try:
+            self._producer_id = await client.init_producer_id()
+        except BaseException:
+            await client.close()
+            raise
+        self._client = client
+
+    async def close(self) -> None:
+        self._producer_id = None
+        await self._drop_client()
+
+    async def __aenter__(self) -> Self:
+        await self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    async def produce(self, topic: str, partition: int, records: Sequence[ProduceRecord]) -> int:
+        """Send a batch idempotently, retrying the same sequence on transient failures."""
+        async with self._lock:
+            if self._producer_id is None:
+                raise RuntimeError("producer is not started")
+            key = (topic, partition)
+            base_sequence = self._sequences.get(key, 0)
+            for attempt in range(self._max_retries + 1):
+                try:
+                    client = await self._ensure_client()
+                    base_offset = await client.produce(
+                        topic,
+                        partition,
+                        records,
+                        producer_id=self._producer_id,
+                        base_sequence=base_sequence,
+                    )
+                    self._sequences[key] = base_sequence + len(records)
+                    return base_offset
+                except OSError, TimeoutError:
+                    await self._drop_client()
+                    if attempt == self._max_retries:
+                        raise
+                except RequestFailedError as exc:
+                    if exc.error is not ErrorCode.STORAGE_ERROR or attempt == self._max_retries:
+                        raise
+                if self._retry_delay > 0:
+                    await asyncio.sleep(self._retry_delay)
+            raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _ensure_client(self) -> Client:
+        if self._client is None:
+            client = Client(self._host, self._port, self._timeout)
+            await client.connect()
+            self._client = client
+        return self._client
+
+    async def _drop_client(self) -> None:
+        if self._client is not None:
+            client, self._client = self._client, None
+            await client.close()
