@@ -36,6 +36,7 @@ partition does not hold up another, and the topic table has a separate lock. Loc
 the topic table first, then a partition, never the other way round.
 """
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -67,6 +68,8 @@ PRODUCERS_DIR = "~producers"
 MAX_GROUP_LENGTH = 249
 # Every partition keeps files open (lock, segment, index), so the count is capped.
 MAX_PARTITIONS = 1000
+MAX_PARTITIONS = 1000
+DEFAULT_RETENTION_INTERVAL_MS = 60_000
 
 
 class BrokerError(Exception):
@@ -278,6 +281,44 @@ class Broker:
         self._partition(topic, partition)
         return self._offset_store().get(group, topic, partition)
 
+    def sync_all(self) -> None:
+        """Force dirty active segments of every partition to disk.
+
+        Every partition is attempted even if one fails; the first error is raised.
+        """
+        first_error: Exception | None = None
+        for partition in self._all_partitions():
+            with partition.lock:
+                if partition.log.closed:
+                    continue
+                try:
+                    partition.log.sync()
+                except Exception as exc:
+                    logger.exception("failed to sync %s", partition.log.directory)
+                    first_error = first_error or exc
+        if first_error is not None:
+            raise first_error
+
+    def apply_retention(self, now_ms: int | None = None) -> int:
+        """Delete expired segments across every partition. Return total deleted.
+
+        Every partition is attempted even if one fails; the first error is raised.
+        """
+        deleted = 0
+        first_error: Exception | None = None
+        for partition in self._all_partitions():
+            with partition.lock:
+                if partition.log.closed:
+                    continue
+                try:
+                    deleted += partition.log.apply_retention(now_ms)
+                except Exception as exc:
+                    logger.exception("retention failed for %s", partition.log.directory)
+                    first_error = first_error or exc
+        if first_error is not None:
+            raise first_error
+        return deleted
+
     def close(self) -> None:
         with self._topics_lock:
             if self._closed:
@@ -332,6 +373,11 @@ class Broker:
             raise
         return partitions
 
+    def _all_partitions(self) -> list[_Partition]:
+        with self._topics_lock:
+            self._check_open()
+            return [partition for partitions in self._topics.values() for partition in partitions]
+
     def _partition(self, topic: str, partition: int) -> _Partition:
         with self._topics_lock:
             self._check_open()
@@ -381,3 +427,33 @@ class Broker:
     def _check_open(self) -> None:
         if self._closed:
             raise BrokerError("broker is closed")
+
+
+async def run_periodic_sync(broker: Broker) -> None:
+    """Sync every partition every `fsync_interval_ms` in a worker thread until cancelled.
+
+    An error ends the task with that exception so the owner stops serving on a broken disk.
+    """
+    if broker.log_config.fsync_interval_ms == 0:
+        raise ValueError("the broker syncs on every batch; periodic sync is not used")
+    interval = broker.log_config.fsync_interval_ms / 1000
+    while True:
+        await asyncio.sleep(interval)
+        await asyncio.to_thread(broker.sync_all)
+
+
+async def run_periodic_retention(
+    broker: Broker, interval_ms: int = DEFAULT_RETENTION_INTERVAL_MS
+) -> None:
+    """Apply retention across every partition every `interval_ms` in a worker thread.
+
+    An error ends the task with that exception. Cancel this task before closing the broker.
+    """
+    if broker.log_config.retention_bytes is None and broker.log_config.retention_ms is None:
+        raise ValueError("no retention limit is configured; periodic retention is not used")
+    if interval_ms <= 0:
+        raise ValueError(f"interval_ms must be positive, got {interval_ms}")
+    interval = interval_ms / 1000
+    while True:
+        await asyncio.sleep(interval)
+        await asyncio.to_thread(broker.apply_retention)

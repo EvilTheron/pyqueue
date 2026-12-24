@@ -1,3 +1,5 @@
+import asyncio
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -16,10 +18,12 @@ from pyqueue.broker import (
     RecordTooLargeError,
     TopicExistsError,
     UnknownTopicOrPartitionError,
+    run_periodic_retention,
+    run_periodic_sync,
     validate_topic_name,
 )
 from pyqueue.lock import DirectoryLock, DirectoryLockedError
-from pyqueue.log import Log, OffsetOutOfRangeError
+from pyqueue.log import Log, LogConfig, OffsetOutOfRangeError
 from pyqueue.messages import (
     MAX_RECORD_DATA_SIZE,
     ErrorCode,
@@ -427,3 +431,178 @@ def test_close_continues_when_producer_store_fails(
     with pytest.raises(BrokerError, match="closed"):
         broker.init_producer_id()
     Broker(tmp_path).close()  # all locks were released despite the error
+
+
+# --- maintenance: sync_all & apply_retention -------------------------------------
+
+
+def test_sync_all_syncs_every_partition_and_continues_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = LogConfig(fsync_interval_ms=1000)
+    with Broker(tmp_path, config) as broker:
+        broker.create_topic("orders", 2)
+        broker.produce("orders", 0, records(b"a"))
+        broker.produce("orders", 1, records(b"b"))
+
+        synced: list[str] = []
+        real_sync = Log.sync
+
+        def recording_sync(self: Log) -> None:
+            synced.append(self.directory.name)
+            real_sync(self)
+
+        monkeypatch.setattr(Log, "sync", recording_sync)
+        broker.sync_all()
+        assert sorted(synced) == ["0", "1"]
+
+        # Failure in one partition still syncs the other and raises the error.
+        synced.clear()
+        broker.produce("orders", 0, records(b"c"))
+        broker.produce("orders", 1, records(b"d"))
+
+        def failing_first(self: Log) -> None:
+            synced.append(self.directory.name)
+            if self.directory.name == "0":
+                raise OSError("disk error")
+            real_sync(self)
+
+        monkeypatch.setattr(Log, "sync", failing_first)
+        with pytest.raises(OSError, match="disk error"):
+            broker.sync_all()
+        assert sorted(synced) == ["0", "1"]
+
+
+def test_apply_retention_across_partitions_and_continues_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = LogConfig(segment_bytes=120, retention_bytes=150)
+    with Broker(tmp_path, config) as broker:
+        broker.create_topic("orders", 2)
+        for _ in range(6):
+            broker.produce("orders", 0, records(b"x" * 30))
+            broker.produce("orders", 1, records(b"y" * 30))
+        deleted = broker.apply_retention()
+        assert deleted >= 2
+
+        called: list[str] = []
+        real_retention = Log.apply_retention
+
+        def failing_first(self: Log, now_ms: int | None = None) -> int:
+            called.append(self.directory.name)
+            if self.directory.name == "0":
+                raise OSError("delete failed")
+            return real_retention(self, now_ms)
+
+        monkeypatch.setattr(Log, "apply_retention", failing_first)
+        with pytest.raises(OSError, match="delete failed"):
+            broker.apply_retention()
+        assert sorted(called) == ["0", "1"]
+
+
+def test_maintenance_skips_closed_partition_and_rejects_closed_broker(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    broker.create_topic("orders", 1)
+    broker._topics["orders"][0].log.close()
+    broker.sync_all()
+    assert broker.apply_retention() == 0
+    broker.close()
+    with pytest.raises(BrokerError, match="closed"):
+        broker.sync_all()
+    with pytest.raises(BrokerError, match="closed"):
+        broker.apply_retention()
+
+
+async def test_periodic_sync_runs_in_worker_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = LogConfig(fsync_interval_ms=10)
+    with Broker(tmp_path, config) as broker:
+        broker.create_topic("orders", 1)
+        broker.produce("orders", 0, records(b"a"))
+        threads: list[threading.Thread] = []
+        real_sync_all = broker.sync_all
+
+        def recording_sync_all() -> None:
+            threads.append(threading.current_thread())
+            real_sync_all()
+
+        monkeypatch.setattr(broker, "sync_all", recording_sync_all)
+        task = asyncio.create_task(run_periodic_sync(broker))
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if threads:
+                break
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert threads and threads[0] is not threading.main_thread()
+
+
+async def test_periodic_sync_requires_interval_policy(tmp_path: Path) -> None:
+    with Broker(tmp_path) as broker, pytest.raises(ValueError, match="periodic sync"):
+        await run_periodic_sync(broker)
+
+
+async def test_periodic_sync_propagates_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Broker(tmp_path, LogConfig(fsync_interval_ms=10)) as broker:
+
+        def failing_sync() -> None:
+            raise OSError("fsync failed")
+
+        monkeypatch.setattr(broker, "sync_all", failing_sync)
+        with pytest.raises(OSError, match="fsync failed"):
+            await asyncio.wait_for(run_periodic_sync(broker), timeout=1)
+
+
+async def test_periodic_retention_runs_in_worker_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = LogConfig(segment_bytes=120, retention_bytes=150)
+    with Broker(tmp_path, config) as broker:
+        broker.create_topic("orders", 1)
+        for _ in range(6):
+            broker.produce("orders", 0, records(b"x" * 30))
+        threads: list[threading.Thread] = []
+        deleted_counts: list[int] = []
+        real_apply = broker.apply_retention
+
+        def recording_apply(now_ms: int | None = None) -> int:
+            threads.append(threading.current_thread())
+            count = real_apply(now_ms)
+            deleted_counts.append(count)
+            return count
+
+        monkeypatch.setattr(broker, "apply_retention", recording_apply)
+        task = asyncio.create_task(run_periodic_retention(broker, interval_ms=10))
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if threads:
+                break
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert threads and threads[0] is not threading.main_thread()
+        assert sum(deleted_counts) >= 1
+
+
+async def test_periodic_retention_validation_and_error_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Broker(tmp_path) as broker, pytest.raises(ValueError, match="no retention"):
+        await run_periodic_retention(broker, interval_ms=10)
+    with (
+        Broker(tmp_path, LogConfig(retention_ms=1000)) as broker,
+        pytest.raises(ValueError, match="positive"),
+    ):
+        await run_periodic_retention(broker, interval_ms=0)
+    with Broker(tmp_path, LogConfig(retention_ms=1000)) as broker:
+
+        def failing_retention() -> int:
+            raise OSError("retention failed")
+
+        monkeypatch.setattr(broker, "apply_retention", failing_retention)
+        with pytest.raises(OSError, match="retention failed"):
+            await asyncio.wait_for(run_periodic_retention(broker, interval_ms=10), timeout=1)
