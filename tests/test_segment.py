@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from pyqueue.index import Index, index_path
-from pyqueue.record import Record, encode_record
+from pyqueue.record import MAX_RECORD_SIZE, Record, RecordError, encode_record
 from pyqueue.segment import Segment, SegmentCorruptError, segment_path
 
 
@@ -282,3 +282,33 @@ def test_max_timestamp_is_tracked_and_restored(tmp_path: Path) -> None:
         assert segment.max_timestamp_ms == 9
     with Segment(tmp_path, 0) as segment:
         assert segment.max_timestamp_ms == 9
+
+
+def test_append_batch_writes_all_records_and_matches_reopened_index(tmp_path: Path) -> None:
+    with Segment(tmp_path, 0, index_interval_bytes=64) as seg:
+        base = seg.append_batch(
+            [(f"val-{i}".encode() * 10, f"k-{i}".encode()) for i in range(6)],
+            timestamp_ms=1000,
+            producer_id=7,
+            base_sequence=10,
+        )
+        assert base == 0
+        assert seg.next_offset == 6
+        index_before = seg.index.path.read_bytes()
+
+    with Segment(tmp_path, 0, index_interval_bytes=64) as reopened:
+        records = [rec for _, rec in reopened.records()]
+        assert [r.offset for r in records] == list(range(6))
+        assert [r.sequence for r in records] == list(range(10, 16))
+        assert all(r.producer_id == 7 for r in records)
+        assert reopened.index.path.read_bytes() == index_before
+
+
+def test_append_batch_rejects_empty_and_invalid_record_without_writing(tmp_path: Path) -> None:
+    with Segment(tmp_path, 0) as seg:
+        with pytest.raises(ValueError, match="empty"):
+            seg.append_batch([])
+        with pytest.raises(RecordError):
+            seg.append_batch([(b"ok", None), (b"x" * (MAX_RECORD_SIZE + 1), None)])
+        assert seg.size == 0
+        assert seg.next_offset == 0

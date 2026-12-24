@@ -339,7 +339,7 @@ def test_failed_write_stops_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         raise OSError("no space left on device")
 
     with Log(tmp_path) as log:
-        monkeypatch.setattr(Segment, "append", failing_append)
+        monkeypatch.setattr(Segment, "append_batch", failing_append)
         with pytest.raises(OSError):
             log.append(b"a")
         monkeypatch.undo()
@@ -603,8 +603,9 @@ def test_append_batch_syncs_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 def test_append_batch_rolls_segments(tmp_path: Path) -> None:
     with Log(tmp_path, LogConfig(segment_bytes=200)) as log:
         assert log.append_batch([(VALUE, None)] * 10) == 0
-        assert log.segment_count > 1
-        assert [record.offset for record in log.read(0, 10_000)] == list(range(10))
+        assert log.segment_count == 1
+        assert log.append_batch([(VALUE, None)] * 2) == 10
+        assert log.segment_count == 2
 
 
 def test_append_batch_checks_every_record_first(tmp_path: Path) -> None:
@@ -624,28 +625,17 @@ def test_empty_batch_is_rejected(tmp_path: Path) -> None:
 def test_failed_write_in_batch_stops_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real_append = Segment.append
-    calls = 0
-
-    def append_then_fail(
-        self: Segment, value: bytes, key: bytes | None = None, timestamp_ms: int | None = None
-    ) -> int:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise OSError("no space left on device")
-        return real_append(self, value, key, timestamp_ms)
+    def failing_append_batch(self: Segment, *args: object, **kwargs: object) -> int:
+        raise OSError("no space left on device")
 
     with Log(tmp_path) as log:
-        monkeypatch.setattr(Segment, "append", append_then_fail)
+        log.append(b"before")
+        monkeypatch.setattr(Segment, "append_batch", failing_append_batch)
         with pytest.raises(OSError):
-            log.append_batch([(b"a", None), (b"b", None), (b"c", None)])
-        monkeypatch.undo()
+            log.append_batch([(b"a", None), (b"b", None)])
         with pytest.raises(LogFailedError):
-            log.append(b"d")
-    with Log(tmp_path) as reopened:
-        # The unacknowledged batch left a prefix behind; the log is still consistent.
-        assert [record.value for record in reopened.read(0)] == [b"a"]
+            log.append_batch([(b"c", None)])
+        assert [r.value for r in log.read(0)] == [b"before"]
 
 
 def test_append_batch_with_producer_metadata_and_iter_records(tmp_path: Path) -> None:
@@ -678,3 +668,36 @@ def test_append_batch_rejects_invalid_producer_metadata(
                 base_sequence=base_sequence,
             )
         assert log.next_offset == 0
+
+
+def test_append_batch_does_not_split_across_segments(tmp_path: Path) -> None:
+    with Log(tmp_path, LogConfig(segment_bytes=200)) as log:
+        log.append(b"a" * 80)
+        assert log.segment_count == 1
+        base = log.append_batch([(b"b" * 80, None), (b"c" * 80, None), (b"d" * 80, None)])
+        assert base == 1
+        # The batch is not split mid-batch; all 3 records land in the same segment.
+        assert log.segment_count == 1
+        # The next append sees size >= segment_bytes and rolls before writing.
+        assert log.append(b"e" * 80) == 4
+        assert log.segment_count == 2
+
+
+def test_append_syncs_new_segment_after_roll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    synced_fds: list[int] = []
+    real_fsync = os.fsync
+
+    def tracking_fsync(fd: int) -> None:
+        synced_fds.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", tracking_fsync)
+    with Log(tmp_path, LogConfig(segment_bytes=80)) as log:
+        log.append(b"a" * 80)
+        synced_fds.clear()
+        log.append(b"b" * 80)  # triggers roll, then writes into the new segment
+        # Must sync old segment before roll AND sync the new segment after writing.
+        assert len(synced_fds) >= 2
+        assert not log._dirty

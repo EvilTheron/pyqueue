@@ -22,7 +22,7 @@ according to its fsync policy. A segment is not thread-safe.
 import logging
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO, Self
@@ -110,19 +110,52 @@ class Segment:
         leaves the segment unchanged. The data is handed to the operating system but not
         forced to disk; call `sync()` for that.
         """
+        return self.append_batch(
+            [(value, key)],
+            timestamp_ms,
+            producer_id=producer_id,
+            base_sequence=sequence,
+        )
+
+    def append_batch(
+        self,
+        records: Sequence[tuple[bytes, bytes | None]],
+        timestamp_ms: int | None = None,
+        *,
+        producer_id: int = NO_PRODUCER_ID,
+        base_sequence: int = NO_SEQUENCE,
+    ) -> int:
+        """Write a batch of `(value, key)` records in one file write and return the first offset.
+
+        All records are encoded and validated before writing, so a `RecordError` leaves the
+        segment unchanged. Writing the whole batch as one buffer avoids leaving a partial
+        batch in the OS cache if the process is killed mid-batch.
+        """
+        if not records:
+            raise ValueError("batch must not be empty")
         if timestamp_ms is None:
             timestamp_ms = time.time_ns() // 1_000_000
-        offset = self.next_offset
+        idempotent = producer_id != NO_PRODUCER_ID or base_sequence != NO_SEQUENCE
+        base_offset = self.next_offset
+        encoded: list[bytes] = []
+        for index, (value, key) in enumerate(records):
+            seq = base_sequence + index if idempotent and base_sequence >= 0 else base_sequence
+            encoded.append(
+                encode_record(
+                    Record(base_offset + index, timestamp_ms, key, value, producer_id, seq)
+                )
+            )
         position = self.size
-        data = encode_record(Record(offset, timestamp_ms, key, value, producer_id, sequence))
         self._file.seek(position)
-        self._file.write(data)
+        self._file.write(b"".join(encoded))
         self._file.flush()
-        self._track(offset, position, len(data))
+        for index, data in enumerate(encoded):
+            self._track(base_offset + index, position, len(data))
+            position += len(data)
         self._note_timestamp(timestamp_ms)
-        self.size += len(data)
-        self.next_offset += 1
-        return offset
+        self.size = position
+        self.next_offset = base_offset + len(encoded)
+        return base_offset
 
     def read_at(self, position: int) -> tuple[Record, int]:
         """Read the record that starts at `position`. Return it and its size in bytes."""

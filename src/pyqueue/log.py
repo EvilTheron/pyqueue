@@ -1,8 +1,8 @@
 """A partition log: an ordered sequence of segments in one directory.
 
 Records are appended to the last (active) segment. When it reaches `segment_bytes`,
-it is synced and a new segment starts at the next offset. A segment may exceed the
-limit by at most one record, because the check runs before each append.
+it is synced and a new segment starts at the next offset.
+A segment may exceed the limit by at most one batch, because the check runs before each append.
 
 Durability is controlled by `fsync_interval_ms`:
 
@@ -218,45 +218,37 @@ class Log:
         """Append `(value, key)` pairs with one timestamp and return the first offset.
 
         Every record is checked before any is written, so a `RecordError` leaves the log
-        unchanged. With the default policy the batch is synced once, after the last record:
-        one fsync per batch instead of one per record. If an `OSError` is raised, any
-        prefix of the batch may be in the log after a restart, so the caller must treat
-        the whole batch as not acknowledged.
+        unchanged. The whole batch is written to a single segment in one write call (rolling
+        beforehand if the active segment has already reached `segment_bytes`). With the
+        default policy the batch is synced once, after the write: one fsync per batch
+        instead of one per record.
         """
         if not records:
             raise ValueError("batch must not be empty")
         self._check_writable()
         if producer_id == NO_PRODUCER_ID and base_sequence == NO_SEQUENCE:
-            idempotent = False
-        elif (
+            pass
+        elif not (
             0 <= producer_id <= MAX_INT64
             and base_sequence >= 0
             and base_sequence + len(records) - 1 <= MAX_INT32
         ):
-            idempotent = True
-        else:
             raise RecordError(f"invalid producer metadata ({producer_id}, {base_sequence})")
         for value, key in records:
             check_size(key, value)
         if timestamp_ms is None:
             timestamp_ms = time.time_ns() // 1_000_000
 
-        base_offset = self.next_offset
-        self._dirty = True
         try:
-            for index, (value, key) in enumerate(records):
-                if self._segments[-1].size >= self.config.segment_bytes:
-                    self._roll()
-                if idempotent:
-                    self._segments[-1].append(
-                        value,
-                        key,
-                        timestamp_ms,
-                        producer_id=producer_id,
-                        sequence=base_sequence + index,
-                    )
-                else:
-                    self._segments[-1].append(value, key, timestamp_ms)
+            if self._segments[-1].size >= self.config.segment_bytes:
+                self._roll()
+            self._dirty = True
+            base_offset = self._segments[-1].append_batch(
+                records,
+                timestamp_ms,
+                producer_id=producer_id,
+                base_sequence=base_sequence,
+            )
         except OSError as exc:
             self._failure = exc
             raise
